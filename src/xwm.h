@@ -8,6 +8,7 @@ struct wlr_render_pass;
 struct wlr_surface;
 
 int xwm_init(struct server *server);
+void xwm_xwayland_ready(struct server *server);
 void xwm_finish(struct server *server);
 
 struct wlr_surface *xwm_focus_surface(struct server *server);

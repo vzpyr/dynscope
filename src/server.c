@@ -647,9 +647,9 @@ const char *server_display_name(struct dynscope *ds) {
 }
 
 static void handle_xwayland_ready(struct wl_listener *listener, void *data) {
-  (void)listener;
   (void)data;
   struct server *s = wl_container_of(listener, s, xwayland_ready);
+  xwm_xwayland_ready(s);
   clipboard_init(s);
   xcursor_init(s);
   xcursor_refresh(s);

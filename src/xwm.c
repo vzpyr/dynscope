@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <time.h>
+#include <xcb/xcb.h>
 
 #include <wlr/render/pass.h>
 #include <wlr/types/wlr_compositor.h>
@@ -15,11 +17,16 @@
 #include "xwm.h"
 
 #define MAX_DRAWN_SURFACES 64
+#define SYSTEM_TRAY_REQUEST_DOCK 0
+#define XEMBED_EMBEDDED_NOTIFY 0
+#define XEMBED_VERSION 0
+#define TRAY_ICON_MAX_SIZE 64
 
 struct xwindow {
   struct xwm *xwm;
   struct wlr_xwayland_surface *xs;
   uint64_t sequence;
+  bool is_tray;
   struct wl_listener destroy;
   struct wl_listener map_request;
   struct wl_listener associate;
@@ -27,6 +34,8 @@ struct xwindow {
   struct wl_listener request_activate;
   struct wl_listener request_configure;
   struct wl_listener set_title;
+  struct wl_listener set_class;
+  struct wl_listener set_window_type;
   struct wl_list link;
 };
 
@@ -37,7 +46,97 @@ struct xwm {
   struct wlr_xwayland_surface *focus;
   uint64_t next_sequence;
   bool closing;
+  xcb_window_t tray_window;
+  xcb_atom_t atom_tray_selection;
+  xcb_atom_t atom_tray_opcode;
+  xcb_atom_t atom_tray_orientation;
+  xcb_atom_t atom_tray_visual;
+  xcb_atom_t atom_xembed;
+  xcb_atom_t atom_xembed_info;
+  xcb_atom_t atom_manager;
 };
+
+static struct xwindow *xwindow_find(struct xwm *xwm,
+                                    struct wlr_xwayland_surface *xs);
+
+static xcb_connection_t *xwm_xcb_conn(const struct xwm *xwm) {
+  if (xwm == NULL || xwm->server == NULL || xwm->server->xwayland == NULL)
+    return NULL;
+  return wlr_xwayland_get_xwm_connection(xwm->server->xwayland);
+}
+
+static bool xwindow_is_wine_tray(const struct wlr_xwayland_surface *xs) {
+  if (xs->title != NULL && strcmp(xs->title, "Wine System Tray") == 0)
+    return true;
+  if (xs->class != NULL && strcasecmp(xs->class, "explorer.exe") == 0) {
+    if (xs->skip_taskbar || xs->title == NULL || xs->title[0] == '\0' ||
+        (xs->width > 0 && xs->width <= TRAY_ICON_MAX_SIZE && xs->height > 0 &&
+         xs->height <= TRAY_ICON_MAX_SIZE))
+      return true;
+  }
+  return false;
+}
+
+static bool xwindow_is_ignored(const struct xwm *xwm,
+                               const struct xwindow *win) {
+  if (win == NULL)
+    return false;
+  const struct wlr_xwayland_surface *xs = win->xs;
+  if (win->is_tray)
+    return true;
+  if (xwm->tray_window != XCB_WINDOW_NONE && xs->window_id == xwm->tray_window)
+    return true;
+  if (wlr_xwayland_surface_has_window_type(
+          xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DOCK) ||
+      wlr_xwayland_surface_has_window_type(
+          xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DESKTOP) ||
+      wlr_xwayland_surface_has_window_type(
+          xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_NOTIFICATION))
+    return true;
+  if (xwindow_is_wine_tray(xs))
+    return true;
+  return false;
+}
+
+static bool xwindow_can_focus(const struct xwm *xwm,
+                              const struct xwindow *win) {
+  if (win == NULL || xwindow_is_ignored(xwm, win))
+    return false;
+  const struct wlr_xwayland_surface *xs = win->xs;
+  if (xs->override_redirect)
+    return false;
+  if (wlr_xwayland_surface_has_window_type(
+          xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_TOOLBAR) ||
+      wlr_xwayland_surface_has_window_type(
+          xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_MENU) ||
+      wlr_xwayland_surface_has_window_type(
+          xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DROPDOWN_MENU) ||
+      wlr_xwayland_surface_has_window_type(
+          xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_POPUP_MENU) ||
+      wlr_xwayland_surface_has_window_type(
+          xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_TOOLTIP) ||
+      wlr_xwayland_surface_has_window_type(
+          xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_COMBO) ||
+      wlr_xwayland_surface_has_window_type(xs,
+                                           WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DND))
+    return false;
+  return true;
+}
+
+static bool xwindow_has_xembed_info(struct xwm *xwm, xcb_window_t window_id) {
+  xcb_connection_t *conn = xwm_xcb_conn(xwm);
+  if (conn == NULL || xwm->atom_xembed_info == XCB_ATOM_NONE)
+    return false;
+  xcb_get_property_cookie_t cookie =
+      xcb_get_property(conn, 0, window_id, xwm->atom_xembed_info,
+                       XCB_GET_PROPERTY_TYPE_ANY, 0, 2);
+  xcb_get_property_reply_t *reply = xcb_get_property_reply(conn, cookie, NULL);
+  if (reply == NULL)
+    return false;
+  bool present = reply->type != XCB_ATOM_NONE && reply->value_len > 0;
+  free(reply);
+  return present;
+}
 
 static void keyboard_focus(struct xwm *xwm, struct wlr_xwayland_surface *xs) {
   if (xs == NULL || xs->surface == NULL || !xs->surface->mapped)
@@ -52,6 +151,9 @@ static void keyboard_focus(struct xwm *xwm, struct wlr_xwayland_surface *xs) {
 
 static void claim_focus(struct xwm *xwm, struct wlr_xwayland_surface *xs) {
   if (xs == NULL || xs->override_redirect)
+    return;
+  struct xwindow *win = xwindow_find(xwm, xs);
+  if (win == NULL || !xwindow_can_focus(xwm, win))
     return;
   xwm->focus = xs;
   const char *title =
@@ -68,7 +170,8 @@ static struct wlr_xwayland_surface *pick_focus(struct xwm *xwm) {
   uint64_t best_seq = 0;
   wl_list_for_each(win, &xwm->windows, link) {
     struct wlr_xwayland_surface *xs = win->xs;
-    if (xs->override_redirect || xs->surface == NULL || !xs->surface->mapped)
+    if (!xwindow_can_focus(xwm, win) || xs->surface == NULL ||
+        !xs->surface->mapped)
       continue;
     if (best == NULL || win->sequence >= best_seq) {
       best = xs;
@@ -78,10 +181,32 @@ static struct wlr_xwayland_surface *pick_focus(struct xwm *xwm) {
   return best;
 }
 
+static void xwm_refocus_next(struct xwm *xwm) {
+  struct wlr_xwayland_surface *next = pick_focus(xwm);
+  if (next != NULL) {
+    claim_focus(xwm, next);
+  } else {
+    host_set_title(xwm->server->ds, "dynscope");
+    wlr_seat_keyboard_notify_clear_focus(xwm->server->seat);
+    server_constrain_focused(xwm->server);
+  }
+}
+
+static void xwm_drop_focus_if_current(struct xwm *xwm,
+                                      struct wlr_xwayland_surface *xs) {
+  if (xwm->focus != xs)
+    return;
+  xwm->focus = NULL;
+  xwm_refocus_next(xwm);
+}
+
 static struct wlr_xwayland_surface *xwm_focus_window(struct xwm *xwm) {
-  if (xwm->focus != NULL && !xwm->focus->override_redirect &&
-      xwm->focus->surface != NULL && xwm->focus->surface->mapped)
-    return xwm->focus;
+  if (xwm->focus != NULL) {
+    struct xwindow *win = xwindow_find(xwm, xwm->focus);
+    if (win != NULL && xwindow_can_focus(xwm, win) &&
+        xwm->focus->surface != NULL && xwm->focus->surface->mapped)
+      return xwm->focus;
+  }
   return pick_focus(xwm);
 }
 
@@ -100,6 +225,30 @@ static struct xwindow *xwindow_find(struct xwm *xwm,
   return NULL;
 }
 
+static struct xwindow *xwindow_find_by_id(struct xwm *xwm,
+                                          xcb_window_t window_id) {
+  struct xwindow *win;
+  wl_list_for_each(win, &xwm->windows, link) {
+    if (win->xs->window_id == window_id)
+      return win;
+  }
+  return NULL;
+}
+
+static void xwindow_remove(struct xwindow *win) {
+  wl_list_remove(&win->destroy.link);
+  wl_list_remove(&win->map_request.link);
+  wl_list_remove(&win->associate.link);
+  wl_list_remove(&win->dissociate.link);
+  wl_list_remove(&win->request_activate.link);
+  wl_list_remove(&win->request_configure.link);
+  wl_list_remove(&win->set_title.link);
+  wl_list_remove(&win->set_class.link);
+  wl_list_remove(&win->set_window_type.link);
+  wl_list_remove(&win->link);
+  free(win);
+}
+
 static void handle_destroy(struct wl_listener *listener, void *data) {
   struct xwindow *win = wl_container_of(listener, win, destroy);
   struct xwm *xwm = win->xwm;
@@ -108,34 +257,20 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
 
   dynscope_log_debug("dynscope: window %p destroyed\n", (void *)win->xs);
 
-  if (xwm->focus == win->xs) {
+  bool was_focused = (xwm->focus == win->xs);
+  if (was_focused)
     xwm->focus = NULL;
-  }
 
-  wl_list_remove(&win->destroy.link);
-  wl_list_remove(&win->map_request.link);
-  wl_list_remove(&win->associate.link);
-  wl_list_remove(&win->dissociate.link);
-  wl_list_remove(&win->request_activate.link);
-  wl_list_remove(&win->request_configure.link);
-  wl_list_remove(&win->set_title.link);
-  wl_list_remove(&win->link);
-  free(win);
+  xwindow_remove(win);
 
-  xwm->focus = pick_focus(xwm);
-  if (xwm->focus != NULL) {
-    claim_focus(xwm, xwm->focus);
-  } else {
-    host_set_title(xwm->server->ds, "dynscope");
-    wlr_seat_keyboard_notify_clear_focus(xwm->server->seat);
-    server_constrain_focused(xwm->server);
-  }
+  if (was_focused || xwm->focus == NULL)
+    xwm_refocus_next(xwm);
 
   if (xwm->closing) {
     bool any_mapped = false;
     wl_list_for_each(win, &xwm->windows, link) {
       if (!win->xs->override_redirect && win->xs->surface != NULL &&
-          win->xs->surface->mapped) {
+          win->xs->surface->mapped && !xwindow_is_ignored(xwm, win)) {
         any_mapped = true;
         break;
       }
@@ -153,6 +288,17 @@ static void handle_map_request(struct wl_listener *listener, void *data) {
 
   if (xs->override_redirect)
     return;
+
+  if (!win->is_tray && xwindow_has_xembed_info(xwm, xs->window_id))
+    win->is_tray = true;
+
+  if (xwindow_is_ignored(xwm, win)) {
+    dynscope_log_debug(
+        "dynscope: ignoring tray/non-app window %p \"%s\" class=\"%s\"\n",
+        (void *)xs, xs->title != NULL ? xs->title : "",
+        xs->class != NULL ? xs->class : "");
+    return;
+  }
 
   int sw =
       xwm->server->output != NULL ? xwm->server->output->width : DEFAULT_WIDTH;
@@ -180,6 +326,9 @@ static void handle_map_request(struct wl_listener *listener, void *data) {
       "dynscope: window %p map request \"%s\" configure %ux%u at %d,%d\n",
       (void *)xs, xs->title != NULL ? xs->title : "", w, h, x, y);
 
+  if (!xwindow_can_focus(xwm, win))
+    return;
+
   win->sequence = ++xwm->next_sequence;
   xwindow_raise(xwm, win);
   if (xwm->windows.next != xwm->windows.prev)
@@ -199,6 +348,10 @@ static void handle_associate(struct wl_listener *listener, void *data) {
 
   (void)data;
   dynscope_log_debug("dynscope: window %p associate\n", (void *)xs);
+  if (!win->is_tray && xwindow_has_xembed_info(xwm, xs->window_id))
+    win->is_tray = true;
+  if (!xwindow_can_focus(xwm, win))
+    return;
   if (xwm->focus == NULL || xwm->focus == xs)
     claim_focus(xwm, xs);
 }
@@ -209,23 +362,15 @@ static void handle_dissociate(struct wl_listener *listener, void *data) {
   (void)data;
 
   dynscope_log_debug("dynscope: window %p dissociate\n", (void *)win->xs);
-  if (xwm->focus == win->xs) {
-    xwm->focus = NULL;
-    struct wlr_xwayland_surface *next = pick_focus(xwm);
-    if (next != NULL && next != win->xs) {
-      claim_focus(xwm, next);
-    } else {
-      host_set_title(xwm->server->ds, "dynscope");
-      wlr_seat_keyboard_notify_clear_focus(xwm->server->seat);
-      server_constrain_focused(xwm->server);
-    }
-  }
+  xwm_drop_focus_if_current(xwm, win->xs);
 }
 
 static void handle_request_activate(struct wl_listener *listener, void *data) {
   struct xwindow *win = wl_container_of(listener, win, request_activate);
   struct wlr_xwayland_surface *xs = win->xs;
   (void)data;
+  if (!xwindow_can_focus(win->xwm, win))
+    return;
   dynscope_log_debug("dynscope: window %p request_activate\n", (void *)xs);
   win->sequence = ++win->xwm->next_sequence;
   xwindow_raise(win->xwm, win);
@@ -239,6 +384,9 @@ static void handle_request_configure(struct wl_listener *listener, void *data) {
   struct wlr_xwayland_surface_configure_event *event = data;
   struct xwm *xwm = win->xwm;
 
+  if (xwindow_is_ignored(xwm, win))
+    return;
+
   wlr_xwayland_surface_configure(win->xs, event->x, event->y, event->width,
                                  event->height);
   dynscope_log_debug("dynscope: window %p configure request %ux%u at %d,%d\n",
@@ -251,20 +399,44 @@ static void handle_request_configure(struct wl_listener *listener, void *data) {
                               (int)event->height);
 }
 
-static void handle_set_title(struct wl_listener *listener, void *data) {
-  struct xwindow *win = wl_container_of(listener, win, set_title);
-  (void)data;
-  if (win->xwm->focus == win->xs) {
+static void handle_window_metadata_update(struct xwindow *win) {
+  struct xwm *xwm = win->xwm;
+  if (!xwindow_can_focus(xwm, win)) {
+    xwm_drop_focus_if_current(xwm, win->xs);
+    return;
+  }
+  if (xwm->focus == win->xs) {
     const char *title = win->xs->title != NULL && win->xs->title[0] != '\0'
                             ? win->xs->title
                             : "dynscope";
-    host_set_title(win->xwm->server->ds, title);
+    host_set_title(xwm->server->ds, title);
   }
+}
+
+static void handle_set_title(struct wl_listener *listener, void *data) {
+  struct xwindow *win = wl_container_of(listener, win, set_title);
+  (void)data;
+  handle_window_metadata_update(win);
+}
+
+static void handle_set_class(struct wl_listener *listener, void *data) {
+  struct xwindow *win = wl_container_of(listener, win, set_class);
+  (void)data;
+  handle_window_metadata_update(win);
+}
+
+static void handle_set_window_type(struct wl_listener *listener, void *data) {
+  struct xwindow *win = wl_container_of(listener, win, set_window_type);
+  (void)data;
+  handle_window_metadata_update(win);
 }
 
 static void handle_new_surface(struct wl_listener *listener, void *data) {
   struct xwm *xwm = wl_container_of(listener, xwm, new_surface);
   struct wlr_xwayland_surface *xs = data;
+
+  if (xwm->tray_window != XCB_WINDOW_NONE && xs->window_id == xwm->tray_window)
+    return;
 
   dynscope_log_debug("dynscope: new xwayland surface %p title=\"%s\" "
                      "class=\"%s\" override_redirect=%d\n",
@@ -291,6 +463,10 @@ static void handle_new_surface(struct wl_listener *listener, void *data) {
   wl_signal_add(&xs->events.request_configure, &win->request_configure);
   win->set_title.notify = handle_set_title;
   wl_signal_add(&xs->events.set_title, &win->set_title);
+  win->set_class.notify = handle_set_class;
+  wl_signal_add(&xs->events.set_class, &win->set_class);
+  win->set_window_type.notify = handle_set_window_type;
+  wl_signal_add(&xs->events.set_window_type, &win->set_window_type);
   wl_list_insert(xwm->windows.prev, &win->link);
 }
 
@@ -417,12 +593,13 @@ void xwm_surface_activate(struct server *server, struct wlr_surface *surface) {
     return;
 
   struct xwindow *win = xwindow_find(xwm, xs);
-  if (win != NULL) {
-    win->sequence = ++xwm->next_sequence;
-    xwindow_raise(xwm, win);
-    if (xwm->windows.next != xwm->windows.prev)
-      wlr_xwayland_surface_restack(xs, NULL, XCB_STACK_MODE_ABOVE);
-  }
+  if (win == NULL || !xwindow_can_focus(xwm, win))
+    return;
+
+  win->sequence = ++xwm->next_sequence;
+  xwindow_raise(xwm, win);
+  if (xwm->windows.next != xwm->windows.prev)
+    wlr_xwayland_surface_restack(xs, NULL, XCB_STACK_MODE_ABOVE);
   claim_focus(xwm, xs);
 }
 
@@ -436,7 +613,8 @@ int xwm_close_windows(struct server *server) {
   struct xwindow *win;
   wl_list_for_each(win, &xwm->windows, link) {
     struct wlr_xwayland_surface *xs = win->xs;
-    if (xs->override_redirect || xs->surface == NULL || !xs->surface->mapped)
+    if (xs->override_redirect || xs->surface == NULL || !xs->surface->mapped ||
+        xwindow_is_ignored(xwm, win))
       continue;
     wlr_xwayland_surface_close(xs);
     count++;
@@ -467,7 +645,8 @@ void xwm_pick_surface(struct server *server, double host_x, double host_y,
   struct xwindow *win;
   wl_list_for_each_reverse(win, &xwm->windows, link) {
     struct wlr_xwayland_surface *xs = win->xs;
-    if (!xs->override_redirect || xs->surface == NULL || !xs->surface->mapped)
+    if (!xs->override_redirect || xs->surface == NULL || !xs->surface->mapped ||
+        xwindow_is_ignored(xwm, win))
       continue;
     double rx = (double)(xs->x - focus->x);
     double ry = (double)(xs->y - focus->y);
@@ -520,6 +699,155 @@ void xwm_pick_surface(struct server *server, double host_x, double host_y,
   }
 }
 
+static xcb_atom_t intern_atom(xcb_connection_t *conn, const char *name) {
+  xcb_intern_atom_cookie_t cookie =
+      xcb_intern_atom(conn, 0, (uint16_t)strlen(name), name);
+  xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(conn, cookie, NULL);
+  if (reply == NULL)
+    return XCB_ATOM_NONE;
+  xcb_atom_t atom = reply->atom;
+  free(reply);
+  return atom;
+}
+
+static void xwm_dock_tray_icon(struct xwm *xwm, xcb_window_t icon_win,
+                               xcb_timestamp_t timestamp) {
+  xcb_connection_t *conn = xwm_xcb_conn(xwm);
+  if (conn == NULL || xwm->tray_window == XCB_WINDOW_NONE ||
+      icon_win == XCB_WINDOW_NONE)
+    return;
+
+  dynscope_log_debug("dynscope: docking tray icon 0x%x into hidden tray\n",
+                     icon_win);
+
+  struct xwindow *win = xwindow_find_by_id(xwm, icon_win);
+  if (win != NULL) {
+    win->is_tray = true;
+    xwm_drop_focus_if_current(xwm, win->xs);
+  }
+
+  xcb_unmap_window(conn, icon_win);
+  xcb_reparent_window(conn, icon_win, xwm->tray_window, 0, 0);
+
+  if (xwm->atom_xembed != XCB_ATOM_NONE) {
+    xcb_client_message_event_t msg = {
+        .response_type = XCB_CLIENT_MESSAGE,
+        .format = 32,
+        .window = icon_win,
+        .type = xwm->atom_xembed,
+        .data.data32 =
+            {
+                timestamp,
+                XEMBED_EMBEDDED_NOTIFY,
+                0,
+                xwm->tray_window,
+                XEMBED_VERSION,
+            },
+    };
+    xcb_send_event(conn, 0, icon_win, XCB_EVENT_MASK_NO_EVENT,
+                   (const char *)&msg);
+  }
+  xcb_flush(conn);
+}
+
+static bool xwm_user_event_handler(struct wlr_xwayland *xwayland,
+                                   xcb_generic_event_t *event) {
+  struct xwm *xwm = xwayland->data;
+  if (xwm == NULL)
+    return false;
+
+  uint8_t type = event->response_type & 0x7f;
+  if (type == XCB_CREATE_NOTIFY) {
+    xcb_create_notify_event_t *ev = (xcb_create_notify_event_t *)event;
+    if (ev->window == xwm->tray_window)
+      return true;
+  } else if (type == XCB_DESTROY_NOTIFY) {
+    xcb_destroy_notify_event_t *ev = (xcb_destroy_notify_event_t *)event;
+    if (ev->window == xwm->tray_window)
+      return true;
+  } else if (type == XCB_CLIENT_MESSAGE) {
+    xcb_client_message_event_t *cm = (xcb_client_message_event_t *)event;
+    if (cm->window == xwm->tray_window && cm->type == xwm->atom_tray_opcode &&
+        cm->format == 32 && cm->data.data32[1] == SYSTEM_TRAY_REQUEST_DOCK) {
+      xwm_dock_tray_icon(xwm, cm->data.data32[2], cm->data.data32[0]);
+      return true;
+    }
+  }
+  return false;
+}
+
+void xwm_xwayland_ready(struct server *server) {
+  struct xwm *xwm = server->xwm;
+  if (xwm == NULL || server->xwayland == NULL)
+    return;
+
+  xcb_connection_t *conn = xwm_xcb_conn(xwm);
+  if (conn == NULL)
+    return;
+  xcb_screen_t *screen = xcb_setup_roots_iterator(xcb_get_setup(conn)).data;
+  if (screen == NULL)
+    return;
+
+  xwm->atom_tray_selection = intern_atom(conn, "_NET_SYSTEM_TRAY_S0");
+  xwm->atom_tray_opcode = intern_atom(conn, "_NET_SYSTEM_TRAY_OPCODE");
+  xwm->atom_tray_orientation =
+      intern_atom(conn, "_NET_SYSTEM_TRAY_ORIENTATION");
+  xwm->atom_tray_visual = intern_atom(conn, "_NET_SYSTEM_TRAY_VISUAL");
+  xwm->atom_xembed = intern_atom(conn, "_XEMBED");
+  xwm->atom_xembed_info = intern_atom(conn, "_XEMBED_INFO");
+  xwm->atom_manager = intern_atom(conn, "MANAGER");
+
+  if (xwm->atom_tray_selection == XCB_ATOM_NONE)
+    return;
+
+  xwm->tray_window = xcb_generate_id(conn);
+  uint32_t values[] = {1};
+  xcb_create_window(conn, XCB_COPY_FROM_PARENT, xwm->tray_window, screen->root,
+                    0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                    screen->root_visual, XCB_CW_OVERRIDE_REDIRECT, values);
+
+  if (xwm->atom_tray_orientation != XCB_ATOM_NONE) {
+    uint32_t orientation = 0;
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, xwm->tray_window,
+                        xwm->atom_tray_orientation, XCB_ATOM_CARDINAL, 32, 1,
+                        &orientation);
+  }
+  if (xwm->atom_tray_visual != XCB_ATOM_NONE) {
+    xcb_visualid_t visual = screen->root_visual;
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, xwm->tray_window,
+                        xwm->atom_tray_visual, XCB_ATOM_VISUALID, 32, 1,
+                        &visual);
+  }
+
+  xcb_set_selection_owner(conn, xwm->tray_window, xwm->atom_tray_selection,
+                          XCB_CURRENT_TIME);
+
+  if (xwm->atom_manager != XCB_ATOM_NONE) {
+    xcb_client_message_event_t msg = {
+        .response_type = XCB_CLIENT_MESSAGE,
+        .format = 32,
+        .window = screen->root,
+        .type = xwm->atom_manager,
+        .data.data32 =
+            {
+                XCB_CURRENT_TIME,
+                xwm->atom_tray_selection,
+                xwm->tray_window,
+                0,
+                0,
+            },
+    };
+    xcb_send_event(conn, 0, screen->root, XCB_EVENT_MASK_STRUCTURE_NOTIFY,
+                   (const char *)&msg);
+  }
+
+  server->xwayland->data = xwm;
+  server->xwayland->user_event_handler = xwm_user_event_handler;
+  xcb_flush(conn);
+  dynscope_log_debug("dynscope: hidden tray sink 0x%x initialized\n",
+                     xwm->tray_window);
+}
+
 int xwm_init(struct server *server) {
   struct xwm *xwm = calloc(1, sizeof(*xwm));
   if (xwm == NULL) {
@@ -538,20 +866,23 @@ void xwm_finish(struct server *server) {
   struct xwm *xwm = server->xwm;
   if (xwm == NULL)
     return;
+  xcb_connection_t *conn = xwm_xcb_conn(xwm);
+  if (conn != NULL && xwm->tray_window != XCB_WINDOW_NONE) {
+    xcb_destroy_window(conn, xwm->tray_window);
+    xcb_flush(conn);
+    xwm->tray_window = XCB_WINDOW_NONE;
+  }
   server->xwm = NULL;
+  if (server->xwayland != NULL) {
+    if (server->xwayland->data == xwm) {
+      server->xwayland->user_event_handler = NULL;
+      server->xwayland->data = NULL;
+    }
+  }
   wl_list_remove(&xwm->new_surface.link);
   struct xwindow *win;
   struct xwindow *tmp;
-  wl_list_for_each_safe(win, tmp, &xwm->windows, link) {
-    wl_list_remove(&win->destroy.link);
-    wl_list_remove(&win->map_request.link);
-    wl_list_remove(&win->associate.link);
-    wl_list_remove(&win->dissociate.link);
-    wl_list_remove(&win->request_activate.link);
-    wl_list_remove(&win->request_configure.link);
-    wl_list_remove(&win->set_title.link);
-    free(win);
-  }
+  wl_list_for_each_safe(win, tmp, &xwm->windows, link) { xwindow_remove(win); }
   free(xwm);
 }
 
@@ -597,7 +928,8 @@ void xwm_draw(struct server *server, struct wlr_render_pass *pass, int width,
   struct xwindow *win;
   wl_list_for_each(win, &xwm->windows, link) {
     struct wlr_xwayland_surface *xs = win->xs;
-    if (!xs->override_redirect || xs->surface == NULL || !xs->surface->mapped)
+    if (!xs->override_redirect || xs->surface == NULL || !xs->surface->mapped ||
+        xwindow_is_ignored(xwm, win))
       continue;
     double rx = (double)(xs->x - focus->x);
     double ry = (double)(xs->y - focus->y);
