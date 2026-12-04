@@ -60,6 +60,14 @@ Install with:
 meson install -C build --skip-subprojects
 ```
 
+## Uninstallation
+
+Simply delete this file:
+
+```bash
+rm ~/.local/bin/dynscope
+```
+
 ## License
 
 [MIT](LICENSE)
